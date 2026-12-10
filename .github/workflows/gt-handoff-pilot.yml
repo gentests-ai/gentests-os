@@ -32,17 +32,40 @@ env:
   GT_RUN_ID: ${{ github.run_id }}
 
 jobs:
-  handoff:
+  inbox:
     if: >-
       vars.GT_HANDOFF_PILOT_ENABLED == 'true' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.issue == '157' && inputs.recover_publication == '') ||
-       (github.event_name == 'issues' && github.event.issue.number == 157 &&
-        github.event.issue.state == 'open' && github.event.label.name == 'gt47-agent:AGT-QA'))
-    runs-on: [self-hosted, linux, gt-handoff-pilot]
+      github.event_name == 'issues' && github.event.issue.number == 157 &&
+      github.event.issue.state == 'open' && github.event.label.name == 'gt47-agent:AGT-QA'
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
       issues: write
+    outputs:
+      handoff_id: ${{ steps.forward.outputs.handoff_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Publish delivery in issue 158
+        id: forward
+        env:
+          GT_HANDOFF_INBOX_POLICY: ${{ vars.GT_HANDOFF_INBOX_POLICY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.gt_handoff_actions inbox ''
+
+  handoff:
+    needs: inbox
+    if: >-
+      ${{ always() && !cancelled() && vars.GT_HANDOFF_PILOT_ENABLED == 'true' &&
+          (needs.inbox.result == 'success' ||
+           (github.event_name == 'workflow_dispatch' && inputs.issue == '157' && inputs.recover_publication == '')) }}
+    runs-on: [self-hosted, linux, gt-handoff-pilot]
+    timeout-minutes: 5
+    permissions:
+      contents: write
     outputs:
       handoff_id: ${{ steps.dispatch.outputs.handoff_id }}
     steps:
@@ -53,7 +76,7 @@ jobs:
       - name: Advance handoff
         id: dispatch
         env:
-          GT_AUTHORITY: ${{ inputs.authority }}
+          GT_AUTHORITY: ${{ needs.inbox.outputs.handoff_id || inputs.authority }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -m scripts.gt_handoff_actions dispatch "$GT_AUTHORITY"
   publish:

@@ -94,8 +94,15 @@ def label_authority(event, policy, actor):
     return authority, request["revision"]
 
 
-def configuration():
-    policy = read_policy()
+def hosted_policy():
+    raw = os.environ.get("GT_HANDOFF_INBOX_POLICY", "")
+    if not raw or len(raw.encode()) > 48000:
+        raise Blocked("política autorizada da caixa de entrada ausente ou inválida")
+    return json.loads(raw)
+
+
+def configuration(load_policy=read_policy):
+    policy = load_policy()
     ref = os.environ["GT_REF"]
     sha = os.environ["GT_SHA"]
     actor = os.environ["GT_ACTOR_ID"]
@@ -121,7 +128,8 @@ def configuration():
     return policy, sha, actor, f"https://github.com/{REPOSITORY}/actions/runs/{run_id}", authority
 
 
-def dispatch(store, policy, sha, actor, run, authority, *, inbox_token=None):
+def dispatch(store, policy, sha, actor, run, authority, *, inbox_token=None,
+             expected_inbox=None, load_policy=read_policy):
     request = policy["decisions"][authority]["request"]
     if (request["repository"], request["revision"], request["authority"]) != (
         REPOSITORY, sha, authority
@@ -139,15 +147,24 @@ def dispatch(store, policy, sha, actor, run, authority, *, inbox_token=None):
                 "url": f"https://github.com/{REPOSITORY}/blob/{sha}/{path}"}
     binding = {"request": request, "delivery": delivery, "contracts": contracts}
     key = reserve(store, binding, profile, run)
+    if expected_inbox is not None:
+        with edit(store) as journal:
+            inbox = find(journal, key).get("inbox_publication")
+            if key != expected_inbox or not re.fullmatch(
+                rf"https://github.com/{REPOSITORY}/issues/158#issuecomment-[1-9][0-9]*", inbox or ""
+            ):
+                raise Blocked("entrega da #158 ausente ou divergente no journal")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"handoff_id={key}\n")
     def recheck():
-        updated = read_policy()
+        updated = load_policy()
         if (updated["ref"], updated["workflow_ref"], updated["repository"]) != (
             policy["ref"], policy["workflow_ref"], policy["repository"]
         ) or updated["agents"][request["sender"]] != policy["agents"][request["sender"]]:
             raise Blocked("sandbox policy binding changed")
-        if inbox_token is not None and updated.get("label_route") != policy["label_route"]:
+        if (inbox_token is not None or expected_inbox is not None) and (
+            updated.get("label_route") != policy["label_route"]
+        ):
             raise Blocked("configuração da rota de label alterada")
         if authorized(updated, request, actor, time.time()) != profile:
             raise Blocked("recipient configuration changed")
@@ -155,6 +172,7 @@ def dispatch(store, policy, sha, actor, run, authority, *, inbox_token=None):
     if inbox_token is not None:
         recheck()
         print(publish(store, key, inbox_token, destination=158))
+        return
     advance(store, key, Specialist(profile), recheck, run, deadline=time.monotonic() + 90)
 
 
@@ -246,15 +264,21 @@ def publish(store, key, token, call=None, *, destination=157):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("dispatch", "publish"))
+    parser.add_argument("mode", choices=("inbox", "dispatch", "publish"))
     parser.add_argument("reference")
     args = parser.parse_args()
     try:
-        policy, sha, actor, run, label_decision = configuration()
+        load_policy = hosted_policy if args.mode == "inbox" else read_policy
+        policy, sha, actor, run, label_decision = configuration(load_policy)
         store = HandoffStore(os.environ["GH_TOKEN"])
-        if args.mode == "dispatch":
+        if args.mode == "inbox":
+            if not label_decision:
+                raise Blocked("caixa de entrada requer evento de label autorizado")
+            dispatch(store, policy, sha, actor, run, label_decision,
+                     inbox_token=os.environ["GH_TOKEN"], load_policy=load_policy)
+        elif args.mode == "dispatch":
             dispatch(store, policy, sha, actor, run, label_decision or args.reference,
-                     inbox_token=os.environ["GH_TOKEN"] if label_decision else None)
+                     expected_inbox=args.reference if label_decision else None, load_policy=load_policy)
         else:
             if actor not in policy["publishers"] or not re.fullmatch(r"[0-9a-f]{64}", args.reference):
                 raise Blocked("publisher or handoff identity rejected")

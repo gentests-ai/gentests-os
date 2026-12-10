@@ -157,12 +157,19 @@ class HandoffTest(unittest.TestCase):
               patch("scripts.gt_handoff_actions.Specialist", return_value=self.endpoint),
               patch("scripts.gt_handoff_actions.github_call", side_effect=github)):
             with self.assertRaises(TimeoutError):
-                dispatch(self.store, self.policy, sha, "4", "run-1", authority, inbox_token="test")
+                dispatch(self.store, self.policy, sha, "4", "run-1", authority, inbox_token="test", load_policy=lambda: self.policy)
             key = output_path.read_text().strip().split("=", 1)[1]
             self.assertEqual(self.state(key)["owner"], "AGT-ENG")
             self.assertEqual(self.state(key)["state"], "prepared")
             self.assertEqual(self.endpoint.calls, [])
-            dispatch(self.store, self.policy, sha, "4", "run-2", authority, inbox_token="test")
+            dispatch(self.store, self.policy, sha, "4", "run-2", authority, inbox_token="test", load_policy=lambda: self.policy)
+            self.assertEqual(self.state(key)["owner"], "AGT-ENG")
+            self.assertEqual(self.endpoint.calls, [])
+            with self.assertRaisesRegex(Blocked, "entrega da #158"):
+                dispatch(self.store, self.policy, sha, "4", "run-2", authority,
+                         expected_inbox="wrong-id", load_policy=lambda: self.policy)
+            dispatch(self.store, self.policy, sha, "4", "run-2", authority,
+                     expected_inbox=key, load_policy=lambda: self.policy)
             self.assertEqual(self.state(key)["owner"], "AGT-QA")
             received = next(event for event in self.state(key)["events"] if event["state"] == "received")
             self.assertEqual(received["evidence"]["authenticated_uid"], 1234)
