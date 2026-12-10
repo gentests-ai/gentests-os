@@ -60,6 +60,7 @@ jobs:
     needs: inbox
     if: >-
       ${{ always() && !cancelled() && vars.GT_HANDOFF_PILOT_ENABLED == 'true' &&
+          vars.GT_HANDOFF_REMOTE_ENABLED == 'true' &&
           (needs.inbox.result == 'success' ||
            (github.event_name == 'workflow_dispatch' && inputs.issue == '157' && inputs.recover_publication == '')) }}
     runs-on: [self-hosted, linux, gt-handoff-pilot]
