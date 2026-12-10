@@ -185,6 +185,41 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(len([url for method, url in attempts if method == "POST" and "/158/" in url]), 1)
         self.assertEqual(self.endpoint.calls, ["receive", "decide", "start", "review"])
 
+    def test_first_label_is_saved_on_existing_reservation(self):
+        event = self.configure_label_route()
+        authority, sha = label_authority(event, self.policy, "4")
+        key = self.prepare()
+        original = self.state(key)
+        first_label = {"label": QA_LABEL, "login": "operator", "account_id": "4",
+                       "issue": 157, "revision": sha, "run": "label-run"}
+        profile = self.permit()
+        self.assertEqual(self.request["authority"], authority)
+        self.assertEqual(reserve(self.store, self.binding, profile, "label-run",
+                                 label_event=first_label), key)
+
+        comment = {}
+
+        def github(method, url, token, payload=None):
+            if method == "POST":
+                self.assertFalse(comment)
+                comment.update(id=42, body=payload["body"],
+                               user={"login": "github-actions[bot]", "id": 41898282})
+            return comment
+
+        url = publish(self.store, key, "test", github, destination=158)
+        replay = dict(first_label, run="replay-run")
+        self.assertEqual(reserve(self.store, self.binding, profile, "replay-run", label_event=replay), key)
+        self.assertEqual(publish(self.store, key, "test", github, destination=158), url)
+        current = self.state(key)
+        self.assertEqual((current["state"], current["owner"]), (original["state"], original["owner"]))
+        self.assertEqual(current["events"][0], original["events"][0])
+        self.assertEqual([event["state"] for event in current["events"]],
+                         ["prepared", "label_observed", "inbox_published"])
+        self.assertEqual(current["events"][1]["evidence"], first_label)
+        self.assertEqual(current["events"][2]["actor"], "github-actions[bot]")
+        self.assertEqual(current["events"][2]["evidence"]["url"], url)
+        self.assertEqual(self.endpoint.calls, [])
+
     def test_label_inbox_readback_and_explicit_github_failure(self):
         self.configure_label_route()
         key = self.prepare()

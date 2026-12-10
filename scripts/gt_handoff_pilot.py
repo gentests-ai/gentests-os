@@ -111,6 +111,10 @@ def reserve(store, binding, profile, run, *, label_event=None):
         if existing:
             if existing["id"] != key or existing["binding"] != binding:
                 raise Blocked("conflicting handoff for task revision")
+            if label_event is not None and not any(
+                event["state"] == "label_observed" for event in existing["events"]
+            ):
+                append_event(existing, "label_observed", req["sender"], label_event)
             return key
         for dependency in req["depends_on"]:
             previous = find(journal, dependency)
