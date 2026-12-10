@@ -1,0 +1,101 @@
+name: GT handoff pilot
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      authority:
+        description: Reference of the sandbox authorization
+        required: true
+        type: string
+      issue:
+        description: Canonical issue
+        required: true
+        type: string
+      recover_publication:
+        description: Existing handoff ID for publication-only recovery
+        required: false
+        type: string
+
+permissions: {}
+
+env:
+  GT_REPOSITORY: ${{ github.repository }}
+  GT_REF: ${{ github.ref }}
+  GT_SHA: ${{ github.sha }}
+  GT_WORKFLOW_REF: ${{ github.workflow_ref }}
+  GT_EVENT: ${{ github.event_name }}
+  GT_ACTOR_ID: ${{ github.actor_id }}
+  GT_ACTOR: ${{ github.actor }}
+  GT_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+  GT_RUN_ID: ${{ github.run_id }}
+
+jobs:
+  inbox:
+    if: >-
+      vars.GT_HANDOFF_PILOT_ENABLED == 'true' &&
+      github.event_name == 'issues' && github.event.issue.number == 157 &&
+      github.event.issue.state == 'open' && github.event.label.name == 'gt47-agent:AGT-QA'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      handoff_id: ${{ steps.forward.outputs.handoff_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Publish delivery in issue 158
+        id: forward
+        env:
+          GT_HANDOFF_INBOX_POLICY: ${{ vars.GT_HANDOFF_INBOX_POLICY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.gt_handoff_actions inbox ''
+
+  handoff:
+    needs: inbox
+    if: >-
+      ${{ always() && !cancelled() && vars.GT_HANDOFF_PILOT_ENABLED == 'true' &&
+          (needs.inbox.result == 'success' ||
+           (github.event_name == 'workflow_dispatch' && inputs.issue == '157' && inputs.recover_publication == '')) }}
+    runs-on: [self-hosted, linux, gt-handoff-pilot]
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      handoff_id: ${{ steps.dispatch.outputs.handoff_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Advance handoff
+        id: dispatch
+        env:
+          GT_AUTHORITY: ${{ needs.inbox.outputs.handoff_id || inputs.authority }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.gt_handoff_actions dispatch "$GT_AUTHORITY"
+  publish:
+    needs: handoff
+    if: >-
+      ${{ always() && !cancelled() && vars.GT_HANDOFF_PILOT_ENABLED == 'true'
+          && (needs.handoff.result == 'success' ||
+              (github.event_name == 'workflow_dispatch' && inputs.issue == '157' && inputs.recover_publication != '')) }}
+    runs-on: [self-hosted, linux, gt-handoff-pilot]
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Publish durable outcome
+        env:
+          GT_HANDOFF_ID: ${{ inputs.recover_publication || needs.handoff.outputs.handoff_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.gt_handoff_actions publish "$GT_HANDOFF_ID"

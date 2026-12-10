@@ -29,6 +29,10 @@ class NoRedirect(HTTPRedirectHandler):
         raise ValueError('redirect refused')
 
 class GitHubStore:
+    commit_message = "GT47 advisory state"
+    request_timeout = 20
+    transient_read_statuses = ()
+
     def __init__(self, token, *, branch=BRANCH):
         if not token:
             raise ValueError('GitHub state token required')
@@ -44,9 +48,11 @@ class GitHubStore:
                 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json',
                 'X-GitHub-Api-Version': '2022-11-28'})
         try:
-            with build_opener(NoRedirect).open(request, timeout=20) as response:
+            with build_opener(NoRedirect).open(request, timeout=self.request_timeout) as response:
                 raw = response.read(1_000_001)
         except HTTPError as exc:
+            if method == "GET" and exc.code in self.transient_read_statuses:
+                raise
             if exc.code in (404, 409, 422):
                 return exc.code, None
             raise ValueError('GitHub state HTTP failure') from None
@@ -63,7 +69,7 @@ class GitHubStore:
         return json.loads(base64.b64decode(result['content'])), result['sha']
 
     def put(self, path, value, version):
-        body = {'message': 'GT47 advisory state', 'branch': self.branch,
+        body = {'message': self.commit_message, 'branch': self.branch,
                 'content': base64.b64encode(json.dumps(value, sort_keys=True).encode()).decode()}
         if version is not None:
             body['sha'] = version
