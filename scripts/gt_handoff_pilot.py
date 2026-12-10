@@ -92,13 +92,17 @@ def edit(store):
         raise Blocked("journal changed concurrently; reconcile persisted state")
 
 
-def record(transfer, state, actor, evidence, *, owner=None, outcome=None):
+def append_event(transfer, state, actor, evidence):
     transfer["events"].append({"state": state, "actor": actor, "evidence": evidence,
                               "at": datetime.now(timezone.utc).isoformat()})
+
+
+def record(transfer, state, actor, evidence, *, owner=None, outcome=None):
+    append_event(transfer, state, actor, evidence)
     transfer.update(state=state, owner=owner or transfer["owner"], outcome=outcome)
 
 
-def reserve(store, binding, profile, run):
+def reserve(store, binding, profile, run, *, label_event=None):
     req = binding["request"]
     stage = digest([req[k] for k in ("repository", "issue", "mission", "task", "revision")])
     key = digest([stage, req["sender"], req["recipient"]])
@@ -124,6 +128,8 @@ def reserve(store, binding, profile, run):
         journal[key] = {"id": key, "stage": stage, "recipient": req["recipient"],
                         "binding": binding, "owner": req["sender"], "events": [],
                         "publication": None}
+        if label_event is not None:
+            append_event(journal[key], "label_observed", req["sender"], label_event)
         record(journal[key], "prepared", req["sender"], run)
     return key
 

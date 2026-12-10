@@ -14,7 +14,7 @@ from urllib.request import Request, build_opener
 from scripts.gt47_t08_executor_https import _RejectRedirects
 from scripts.gt47_t06_groq_runner import GitHubStore
 from scripts.gt_handoff_pilot import (
-    Blocked, FINAL_RESULTS, Specialist, advance, authorized, edit, encode, find, reserve,
+    Blocked, FINAL_RESULTS, Specialist, advance, append_event, authorized, edit, encode, find, reserve,
 )
 
 CONFIG_DIR = Path("/etc/gt-handoff-157")
@@ -118,18 +118,22 @@ def configuration(load_policy=read_policy):
         raise Blocked("workflow identity or revision rejected")
     event_name = os.environ["GT_EVENT"]
     authority = None
+    label_event = None
+    run = f"https://github.com/{REPOSITORY}/actions/runs/{run_id}"
     if event_name == "issues":
         if policy["label_route"]["controller_sha"] != sha:
             raise Blocked("revisão do workflow de label divergente")
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
         authority, sha = label_authority(event, policy, actor)
+        label_event = {"label": QA_LABEL, "login": os.environ["GT_ACTOR"],
+                       "account_id": actor, "issue": 157, "revision": sha, "run": run}
     elif event_name != "workflow_dispatch":
         raise Blocked("evento do workflow não autorizado")
-    return policy, sha, actor, f"https://github.com/{REPOSITORY}/actions/runs/{run_id}", authority
+    return policy, sha, actor, run, authority, label_event
 
 
 def dispatch(store, policy, sha, actor, run, authority, *, inbox_token=None,
-             expected_inbox=None, load_policy=read_policy):
+             expected_inbox=None, load_policy=read_policy, label_event=None):
     request = policy["decisions"][authority]["request"]
     if (request["repository"], request["revision"], request["authority"]) != (
         REPOSITORY, sha, authority
@@ -146,7 +150,7 @@ def dispatch(store, policy, sha, actor, run, authority, *, inbox_token=None,
     delivery = {"sha256": snapshot(path, sha, 50000), "revision": sha, "path": path,
                 "url": f"https://github.com/{REPOSITORY}/blob/{sha}/{path}"}
     binding = {"request": request, "delivery": delivery, "contracts": contracts}
-    key = reserve(store, binding, profile, run)
+    key = reserve(store, binding, profile, run, label_event=label_event)
     if expected_inbox is not None:
         with edit(store) as journal:
             inbox = find(journal, key).get("inbox_publication")
@@ -209,8 +213,8 @@ def publish(store, key, token, call=None, *, destination=157):
                 REPOSITORY, 157, "AGT-ENG", "AGT-QA"
             ):
                 raise Blocked("destinatário da caixa de entrada divergente")
-            payload = {"id": key, "binding": transfer["binding"],
-                       "run": transfer["events"][0]["evidence"]}
+            preparation = next(event for event in transfer["events"] if event["state"] == "prepared")
+            payload = {"id": key, "binding": transfer["binding"], "run": preparation["evidence"]}
             heading = "Entrega de Engenharia para AGT-QA · origem #157"
         else:
             fields = ("id", "state", "owner", "binding", "events", "outcome")
@@ -256,9 +260,20 @@ def publish(store, key, token, call=None, *, destination=157):
         if (persisted.get("id") != match["id"] or persisted.get("body") != body
                 or persisted.get("user", {}).get("login") != "github-actions[bot]"):
             raise Blocked("entrega na #158 sem confirmação do GitHub; reconciliar journal")
+        match = persisted
     url = f"https://github.com/{REPOSITORY}/issues/{destination}#issuecomment-{match['id']}"
     with edit(store) as journal:
-        find(journal, key)[field] = url
+        current = find(journal, key)
+        if current.get(field) != url:
+            if current.get(field) != "reserved":
+                raise Blocked("reserva de publicação divergente; reconciliar journal")
+            if inbox:
+                publisher = match["user"]
+                append_event(current, "inbox_published", publisher["login"], {
+                    "url": url, "account_id": publisher.get("id"),
+                    "revision": current["binding"]["request"]["revision"],
+                })
+            current[field] = url
     return url
 
 
@@ -269,13 +284,13 @@ def main():
     args = parser.parse_args()
     try:
         load_policy = hosted_policy if args.mode == "inbox" else read_policy
-        policy, sha, actor, run, label_decision = configuration(load_policy)
+        policy, sha, actor, run, label_decision, label_event = configuration(load_policy)
         store = HandoffStore(os.environ["GH_TOKEN"])
         if args.mode == "inbox":
             if not label_decision:
                 raise Blocked("caixa de entrada requer evento de label autorizado")
             dispatch(store, policy, sha, actor, run, label_decision,
-                     inbox_token=os.environ["GH_TOKEN"], load_policy=load_policy)
+                     inbox_token=os.environ["GH_TOKEN"], load_policy=load_policy, label_event=label_event)
         elif args.mode == "dispatch":
             dispatch(store, policy, sha, actor, run, label_decision or args.reference,
                      expected_inbox=args.reference if label_decision else None, load_policy=load_policy)
