@@ -29,6 +29,8 @@ class NoRedirect(HTTPRedirectHandler):
         raise ValueError('redirect refused')
 
 class GitHubStore:
+    commit_message = "GT47 advisory state"
+
     def __init__(self, token, *, branch=BRANCH):
         if not token:
             raise ValueError('GitHub state token required')
@@ -63,7 +65,7 @@ class GitHubStore:
         return json.loads(base64.b64decode(result['content'])), result['sha']
 
     def put(self, path, value, version):
-        body = {'message': 'GT47 advisory state', 'branch': self.branch,
+        body = {'message': self.commit_message, 'branch': self.branch,
                 'content': base64.b64encode(json.dumps(value, sort_keys=True).encode()).decode()}
         if version is not None:
             body['sha'] = version
