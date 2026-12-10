@@ -26,3 +26,20 @@ Na rota por label, Dev disponibiliza o artefato no commit autorizado e aplica a 
 O controlador reserva o handoff no journal e publica na #158 o ID, a revisão, a referência do artefato e o run original. O job hospedado confirma o comentário pela API e grava a URL no journal. O job dedicado revalida a política local e confere o mesmo ID e a URL da #158 no journal antes de acionar o especialista. O job hospedado exige `issues:write` para a caixa de entrada e `contents:write` para o journal. O job dedicado de execução tem apenas `contents:write` para suas transições. A publicação final na #157 vincula a caixa de entrada e os eventos de recebimento e aceite registrados a partir do serviço autenticado de AGT-QA.
 
 Em timeout de publicação, a reserva permanece. A retomada procura o comentário original do bot com corpo idêntico antes de permitir a execução. Uma falha explícita de acesso ou validação na #158 pode ser retomada após correção. O comentário comprova a entrega à caixa de entrada. O evento `received` comprova o recebimento do destinatário e o evento `accepted` comprova a troca do responsável.
+
+
+### Habilitação por etapa
+
+Após autorização e comprovação das permissões do journal, o cenário assistido usa
+`GT_HANDOFF_PILOT_ENABLED=true` com `GT_HANDOFF_REMOTE_ENABLED` ausente ou
+diferente de `true`. O job hospedado registra a entrega na #158 e grava o vínculo.
+O job dedicado é pulado, inclusive quando houver um `workflow_dispatch` manual
+para iniciar a execução.
+
+A execução pelo serviço autenticado de QA exige também
+`GT_HANDOFF_REMOTE_ENABLED=true`, decisão vigente para essa etapa e verificação
+do runner e do canal. O sucesso da publicação hospedada é evidência de entrega
+à caixa de entrada. O recebimento e o aceite de QA exigem evidências próprias.
+A recuperação explícita de um resultado já persistido, por
+`recover_publication`, continua disponível sob a autorização vigente de
+publicação, com o piloto habilitado.
