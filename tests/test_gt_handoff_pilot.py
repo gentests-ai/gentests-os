@@ -135,12 +135,14 @@ class HandoffTest(unittest.TestCase):
         inbox = {}
         attempts = []
         output_path = self.directory / "actions-output"
+        label_event = {"label": QA_LABEL, "login": "synthetic-operator", "account_id": "4",
+                       "issue": 157, "revision": sha, "run": "run-1"}
 
         def github(method, url, token, payload=None):
             attempts.append((method, url))
             if method == "POST" and url.endswith("/158/comments"):
                 self.assertEqual(self.endpoint.calls, [])
-                inbox.update(id=1581, body=payload["body"], user={"login": "github-actions[bot]"})
+                inbox.update(id=1581, body=payload["body"], user={"login": "github-actions[bot]", "id": 41898282})
                 # Simulate the comment being created before a transport timeout.
                 raise TimeoutError
             if method == "GET":
@@ -157,14 +159,20 @@ class HandoffTest(unittest.TestCase):
               patch("scripts.gt_handoff_actions.Specialist", return_value=self.endpoint),
               patch("scripts.gt_handoff_actions.github_call", side_effect=github)):
             with self.assertRaises(TimeoutError):
-                dispatch(self.store, self.policy, sha, "4", "run-1", authority, inbox_token="test", load_policy=lambda: self.policy)
+                dispatch(self.store, self.policy, sha, "4", "run-1", authority, inbox_token="test", load_policy=lambda: self.policy, label_event=label_event)
             key = output_path.read_text().strip().split("=", 1)[1]
             self.assertEqual(self.state(key)["owner"], "AGT-ENG")
             self.assertEqual(self.state(key)["state"], "prepared")
             self.assertEqual(self.endpoint.calls, [])
-            dispatch(self.store, self.policy, sha, "4", "run-2", authority, inbox_token="test", load_policy=lambda: self.policy)
+            dispatch(self.store, self.policy, sha, "4", "run-2", authority, inbox_token="test", load_policy=lambda: self.policy, label_event=label_event)
             self.assertEqual(self.state(key)["owner"], "AGT-ENG")
             self.assertEqual(self.endpoint.calls, [])
+            events = self.state(key)["events"]
+            self.assertEqual([event["state"] for event in events],
+                             ["label_observed", "prepared", "inbox_published"])
+            self.assertEqual(events[0]["evidence"], label_event)
+            self.assertEqual(events[-1]["actor"], "github-actions[bot]")
+            self.assertEqual(events[-1]["evidence"]["account_id"], 41898282)
             with self.assertRaisesRegex(Blocked, "entrega da #158"):
                 dispatch(self.store, self.policy, sha, "4", "run-2", authority,
                          expected_inbox="wrong-id", load_policy=lambda: self.policy)
@@ -176,6 +184,41 @@ class HandoffTest(unittest.TestCase):
             self.assertTrue(publish(self.store, key, "test").endswith("issuecomment-1571"))
         self.assertEqual(len([url for method, url in attempts if method == "POST" and "/158/" in url]), 1)
         self.assertEqual(self.endpoint.calls, ["receive", "decide", "start", "review"])
+
+    def test_first_label_is_saved_on_existing_reservation(self):
+        event = self.configure_label_route()
+        authority, sha = label_authority(event, self.policy, "4")
+        key = self.prepare()
+        original = self.state(key)
+        first_label = {"label": QA_LABEL, "login": "operator", "account_id": "4",
+                       "issue": 157, "revision": sha, "run": "label-run"}
+        profile = self.permit()
+        self.assertEqual(self.request["authority"], authority)
+        self.assertEqual(reserve(self.store, self.binding, profile, "label-run",
+                                 label_event=first_label), key)
+
+        comment = {}
+
+        def github(method, url, token, payload=None):
+            if method == "POST":
+                self.assertFalse(comment)
+                comment.update(id=42, body=payload["body"],
+                               user={"login": "github-actions[bot]", "id": 41898282})
+            return comment
+
+        url = publish(self.store, key, "test", github, destination=158)
+        replay = dict(first_label, run="replay-run")
+        self.assertEqual(reserve(self.store, self.binding, profile, "replay-run", label_event=replay), key)
+        self.assertEqual(publish(self.store, key, "test", github, destination=158), url)
+        current = self.state(key)
+        self.assertEqual((current["state"], current["owner"]), (original["state"], original["owner"]))
+        self.assertEqual(current["events"][0], original["events"][0])
+        self.assertEqual([event["state"] for event in current["events"]],
+                         ["prepared", "label_observed", "inbox_published"])
+        self.assertEqual(current["events"][1]["evidence"], first_label)
+        self.assertEqual(current["events"][2]["actor"], "github-actions[bot]")
+        self.assertEqual(current["events"][2]["evidence"]["url"], url)
+        self.assertEqual(self.endpoint.calls, [])
 
     def test_label_inbox_readback_and_explicit_github_failure(self):
         self.configure_label_route()
@@ -193,7 +236,7 @@ class HandoffTest(unittest.TestCase):
         def github(method, url, token, payload=None):
             if method == "POST":
                 self.assertTrue(url.endswith("/issues/158/comments"))
-                comment.update(id=42, body=payload["body"], user={"login": "github-actions[bot]"})
+                comment.update(id=42, body=payload["body"], user={"login": "github-actions[bot]", "id": 41898282})
                 return {"id": 42}
             self.assertTrue(url.endswith("/issues/comments/42"))
             return comment
@@ -368,7 +411,7 @@ class HandoffTest(unittest.TestCase):
 
         def recover(method, url, token, payload=None):
             if method == "POST":
-                comments.append(dict(id=313, body=payload["body"], user={"login": "github-actions[bot]"}))
+                comments.append(dict(id=313, body=payload["body"], user={"login": "github-actions[bot]", "id": 41898282}))
                 raise TimeoutError
             return comments
 
