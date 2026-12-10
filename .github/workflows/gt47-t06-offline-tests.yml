@@ -10,6 +10,9 @@ on:
       - "scripts/gt47_t08_*.py"
       - "tests/test_gt47_t08_*.py"
       - "cloudflare/gt47-executor/**"
+      - "scripts/gt_handoff_*.py"
+      - "tests/test_gt_handoff_pilot.py"
+      - ".github/workflows/gt-handoff-pilot.yml"
       - ".github/workflows/gt47-t06-offline-tests.yml"
       - ".github/workflows/gt47-groq-advisory.yml"
   workflow_dispatch:
@@ -54,6 +57,7 @@ jobs:
           python -m unittest discover -s tests -p 'test_gt47_t06_*.py' -v
           python -m unittest discover -s tests -p 'test_gt47_t07_*.py' -v
           python -m unittest discover -s tests -p 'test_gt47_t08_*.py' -v
+          python -m unittest discover -s tests -p 'test_gt_handoff_pilot.py' -v
   recovery-rehearsal:
     if: github.event_name == 'workflow_dispatch' && inputs.enable_test_writes == true
     concurrency:

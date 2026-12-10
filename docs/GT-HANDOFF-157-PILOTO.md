@@ -18,3 +18,11 @@ Uma reserva Git é persistida antes de cada submissão. Uma resposta incerta blo
 Se apenas a publicação falhar, usar `recover_publication` com o ID observado e a mesma ref/SHA. Essa opção usa o resultado persistido. Depois de uma criação de comentário incerta, a recuperação procura o corpo exato publicado pelo bot. Se o comentário continuar ausente, preservar a reserva até confirmação administrativa. Uma falha explícita de permissão ou validação libera a publicação para uma tentativa posterior.
 
 Para reverter, desabilitar o fluxo e preservar o journal, os recibos e o registro canônico. Se o código já tiver sido integrado, preparar um revert do commit pela trilha de revisão aplicável.
+
+## Entrada por label e caixa de entrada de QA
+
+Na rota por label, Dev disponibiliza o artefato no commit autorizado e aplica a label existente `gt47-agent:AGT-QA` na #157 aberta. O workflow de `issues:labeled` precisa estar registrado na branch padrão. O arquivo de política fixa `label_route.controller_sha` para o SHA do controlador na branch padrão e `label_route.authority` para a decisão provisionada, cujo `request.revision` é o SHA da entrega. O evento deve vir do operador autorizado na decisão. O corpo da issue e suas demais labels são tratados como dados.
+
+O controlador reserva o handoff no journal e publica na #158 o ID, a revisão, a referência do artefato e o run original. O controlador confirma o comentário pela API e grava a URL no journal antes de acionar o especialista. Nesta rota o job de encaminhamento exige `issues:write` para a caixa de entrada e `contents:write` para o journal. A publicação final na #157 vincula a caixa de entrada e os eventos de recebimento e aceite registrados a partir do serviço autenticado de AGT-QA.
+
+Em timeout de publicação, a reserva permanece. A retomada procura o comentário original do bot com corpo idêntico antes de permitir a execução. Uma falha explícita de acesso ou validação na #158 pode ser retomada após correção. O comentário comprova a entrega à caixa de entrada. O evento `received` comprova o recebimento do destinatário e o evento `accepted` comprova a troca do responsável.

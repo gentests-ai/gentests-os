@@ -19,7 +19,7 @@ from scripts.gt_handoff_pilot import (
 
 CONFIG_DIR = Path("/etc/gt-handoff-157")
 REPOSITORY = "gentests-ai/gentests-os"
-API = f"https://api.github.com/repos/{REPOSITORY}/issues/157/comments"
+QA_LABEL = "gt47-agent:AGT-QA"
 
 
 class HandoffStore(GitHubStore):
@@ -74,6 +74,26 @@ def read_policy():
         return json.loads(raw)
 
 
+def label_authority(event, policy, actor):
+    route = policy["label_route"]
+    issue = event.get("issue", {})
+    sender = event.get("sender", {})
+    if not (
+        event.get("action") == "labeled"
+        and event.get("repository", {}).get("full_name") == REPOSITORY
+        and issue.get("number") == 157 and issue.get("state") == "open"
+        and "pull_request" not in issue
+        and event.get("label", {}).get("name") == QA_LABEL
+        and type(sender.get("id")) is int and str(sender["id"]) == actor
+    ):
+        raise Blocked("evento de label rejeitado antes do despacho")
+    authority = route["authority"]
+    request = policy["decisions"][authority]["request"]
+    if (request["sender"], request["recipient"]) != ("AGT-ENG", "AGT-QA"):
+        raise Blocked("rota de label divergente")
+    return authority, request["revision"]
+
+
 def configuration():
     policy = read_policy()
     ref = os.environ["GT_REF"]
@@ -82,17 +102,26 @@ def configuration():
     run_id = os.environ["GT_RUN_ID"]
     if not (
         os.environ["GT_REPOSITORY"] == REPOSITORY and policy["repository"] == REPOSITORY
-        and os.environ["GT_EVENT"] == "workflow_dispatch" and policy["ref"] == ref
+        and policy["ref"] == ref
         and policy["workflow_ref"] == os.environ["GT_WORKFLOW_REF"]
         and os.environ["GT_TRIGGERING_ACTOR"] == os.environ["GT_ACTOR"]
         and re.fullmatch(r"[0-9a-f]{40}", sha) and re.fullmatch(r"[0-9]+", run_id)
         and subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == sha
     ):
         raise Blocked("workflow identity or revision rejected")
-    return policy, sha, actor, f"https://github.com/{REPOSITORY}/actions/runs/{run_id}"
+    event_name = os.environ["GT_EVENT"]
+    authority = None
+    if event_name == "issues":
+        if policy["label_route"]["controller_sha"] != sha:
+            raise Blocked("revisão do workflow de label divergente")
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        authority, sha = label_authority(event, policy, actor)
+    elif event_name != "workflow_dispatch":
+        raise Blocked("evento do workflow não autorizado")
+    return policy, sha, actor, f"https://github.com/{REPOSITORY}/actions/runs/{run_id}", authority
 
 
-def dispatch(store, policy, sha, actor, run, authority):
+def dispatch(store, policy, sha, actor, run, authority, *, inbox_token=None):
     request = policy["decisions"][authority]["request"]
     if (request["repository"], request["revision"], request["authority"]) != (
         REPOSITORY, sha, authority
@@ -118,9 +147,14 @@ def dispatch(store, policy, sha, actor, run, authority):
             policy["ref"], policy["workflow_ref"], policy["repository"]
         ) or updated["agents"][request["sender"]] != policy["agents"][request["sender"]]:
             raise Blocked("sandbox policy binding changed")
+        if inbox_token is not None and updated.get("label_route") != policy["label_route"]:
+            raise Blocked("configuração da rota de label alterada")
         if authorized(updated, request, actor, time.time()) != profile:
             raise Blocked("recipient configuration changed")
 
+    if inbox_token is not None:
+        recheck()
+        print(publish(store, key, inbox_token, destination=158))
     advance(store, key, Specialist(profile), recheck, run, deadline=time.monotonic() + 90)
 
 
@@ -135,28 +169,48 @@ def github_call(method, url, token, payload=None):
         return json.loads(response.read(4_000_001))
 
 
-def publish(store, key, token, call=github_call):
+def publish(store, key, token, call=None, *, destination=157):
     """Recover an ambiguous comment creation by searching for the exact bot record."""
+    if call is None:
+        call = github_call
+    if destination not in (157, 158):
+        raise Blocked("issue de destino inválida")
+    inbox = destination == 158
+    field = "inbox_publication" if inbox else "publication"
+    api = f"https://api.github.com/repos/{REPOSITORY}/issues/{destination}/comments"
     with edit(store) as journal:
         transfer = find(journal, key)
-        if transfer["state"] not in FINAL_RESULTS:
+        if not inbox and transfer["state"] not in FINAL_RESULTS:
             raise Blocked("terminal result pending")
-        previous = transfer["publication"]
+        previous = transfer.get(field)
         if previous and previous != "reserved":
             return previous
-        marker = f"<!-- gt-handoff-157:{key} -->"
-        fields = ("id", "state", "owner", "binding", "events", "outcome")
-        body = marker + "\n### Registro do handoff\n\n" + "\n".join(
-            "    " + line for line in json.dumps(
-                {k: transfer[k] for k in fields}, ensure_ascii=True, indent=2).splitlines())
+        if inbox:
+            request = transfer["binding"]["request"]
+            if (request["repository"], request["issue"], request["sender"], request["recipient"]) != (
+                REPOSITORY, 157, "AGT-ENG", "AGT-QA"
+            ):
+                raise Blocked("destinatário da caixa de entrada divergente")
+            payload = {"id": key, "binding": transfer["binding"],
+                       "run": transfer["events"][0]["evidence"]}
+            heading = "Entrega de Engenharia para AGT-QA · origem #157"
+        else:
+            fields = ("id", "state", "owner", "binding", "events", "outcome")
+            payload = {k: transfer[k] for k in fields}
+            if transfer.get("inbox_publication"):
+                payload["inbox_publication"] = transfer["inbox_publication"]
+            heading = "Registro do handoff"
+        marker = f"<!-- gt-handoff-{destination}:{key} -->"
+        body = marker + f"\n### {heading}\n\n" + "\n".join(
+            "    " + line for line in json.dumps(payload, ensure_ascii=True, indent=2).splitlines())
         if len(body) > 60000:
             raise Blocked("publication exceeds issue comment limit")
         if not previous:
-            transfer["publication"] = "reserved"
+            transfer[field] = "reserved"
 
     if previous == "reserved":
         for page in range(1, 21):
-            comments = call("GET", f"{API}?per_page=100&page={page}", token)
+            comments = call("GET", f"{api}?per_page=100&page={page}", token)
             match = next((comment for comment in comments
                           if comment.get("user", {}).get("login") == "github-actions[bot]"
                           and comment.get("body") == body), None)
@@ -168,20 +222,25 @@ def publish(store, key, token, call=github_call):
             raise Blocked("publication reconciliation exceeds page budget")
     else:
         try:
-            match = call("POST", API, token, {"body": body})
+            match = call("POST", api, token, {"body": body})
         except HTTPError as error:
             if error.code in (401, 403, 404, 422, 429):
                 with edit(store) as journal:
                     pending = find(journal, key)
-                    if pending["publication"] == "reserved":
-                        pending["publication"] = None
-            raise Blocked("result persisted; issue publication failed") from None
+                    if pending[field] == "reserved":
+                        pending[field] = None
+            raise Blocked(f"publicação na #{destination} falhou com HTTP {error.code}; reconciliar journal") from None
 
     if not isinstance(match.get("id"), int) or match["id"] <= 0:
         raise Blocked("publication receipt invalid")
-    url = f"https://github.com/{REPOSITORY}/issues/157#issuecomment-{match['id']}"
+    if inbox and previous != "reserved":
+        persisted = call("GET", f"{api.rsplit('/', 2)[0]}/comments/{match['id']}", token)
+        if (persisted.get("id") != match["id"] or persisted.get("body") != body
+                or persisted.get("user", {}).get("login") != "github-actions[bot]"):
+            raise Blocked("entrega na #158 sem confirmação do GitHub; reconciliar journal")
+    url = f"https://github.com/{REPOSITORY}/issues/{destination}#issuecomment-{match['id']}"
     with edit(store) as journal:
-        find(journal, key)["publication"] = url
+        find(journal, key)[field] = url
     return url
 
 
@@ -191,10 +250,11 @@ def main():
     parser.add_argument("reference")
     args = parser.parse_args()
     try:
-        policy, sha, actor, run = configuration()
+        policy, sha, actor, run, label_decision = configuration()
         store = HandoffStore(os.environ["GH_TOKEN"])
         if args.mode == "dispatch":
-            dispatch(store, policy, sha, actor, run, args.reference)
+            dispatch(store, policy, sha, actor, run, label_decision or args.reference,
+                     inbox_token=os.environ["GH_TOKEN"] if label_decision else None)
         else:
             if actor not in policy["publishers"] or not re.fullmatch(r"[0-9a-f]{64}", args.reference):
                 raise Blocked("publisher or handoff identity rejected")

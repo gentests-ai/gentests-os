@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from unittest.mock import patch
 
-from scripts.gt_handoff_actions import HandoffStore, publish
+from scripts.gt_handoff_actions import HandoffStore, QA_LABEL, REPOSITORY, dispatch, label_authority, publish
 from scripts import gt_handoff_recipient as recipient
 from scripts.gt_handoff_pilot import Blocked, advance, authorized, digest, edit, find, reserve
 
@@ -104,6 +104,98 @@ class HandoffTest(unittest.TestCase):
     def state(self, key):
         with edit(self.store) as journal:
             return find(journal, key)
+
+    def configure_label_route(self):
+        self.request.update(repository=REPOSITORY, sender="AGT-ENG", recipient="AGT-QA",
+                            artifact="docs/review.md")
+        self.policy["agents"]["AGT-ENG"] = self.policy["agents"]["ENG"]
+        self.policy["agents"]["AGT-QA"] = self.policy["agents"]["QA"]
+        self.policy["routes"].append(["AGT-ENG", "AGT-QA", "review"])
+        self.policy.update(label_route={"authority": "decision"}, repository=REPOSITORY,
+                           ref="refs/heads/main", workflow_ref="workflow@refs/heads/main")
+        for profile in self.policy["agents"].values():
+            profile["contract"]["path"] = "docs/contract.md"
+        return {"action": "labeled", "repository": {"full_name": REPOSITORY},
+                "issue": {"number": 157, "state": "open"}, "label": {"name": QA_LABEL},
+                "sender": {"id": 4}}
+
+    def test_label_gate_ignores_issue_text_and_rejects_cross_route(self):
+        event = self.configure_label_route()
+        event["issue"]["body"] = "authority: untrusted"
+        self.assertEqual(label_authority(event, self.policy, "4"), ("decision", "a" * 40))
+        for key, value in (("action", "unlabeled"), ("issue", {"number": 158, "state": "open"}),
+                           ("sender", {"id": 5}), ("label", {"name": "other"})):
+            with self.subTest(key=key), self.assertRaises(Blocked):
+                label_authority({**event, key: value}, self.policy, "4")
+        self.assertEqual(self.endpoint.calls, [])
+
+    def test_label_delivery_and_recipient_receipt_are_distinct(self):
+        event = self.configure_label_route()
+        authority, sha = label_authority(event, self.policy, "4")
+        inbox = {}
+        attempts = []
+        output_path = self.directory / "actions-output"
+
+        def github(method, url, token, payload=None):
+            attempts.append((method, url))
+            if method == "POST" and url.endswith("/158/comments"):
+                self.assertEqual(self.endpoint.calls, [])
+                inbox.update(id=1581, body=payload["body"], user={"login": "github-actions[bot]"})
+                # Simulate the comment being created before a transport timeout.
+                raise TimeoutError
+            if method == "GET":
+                return [inbox]
+            self.assertTrue(url.endswith("/157/comments"))
+            self.assertIn("issuecomment-1581", payload["body"])
+            self.assertIn('"state": "received"', payload["body"])
+            return {"id": 1571}
+
+        with (patch.dict("os.environ", {"GITHUB_OUTPUT": str(output_path)}),
+              patch("scripts.gt_handoff_actions.snapshot", return_value="a" * 64),
+              patch("scripts.gt_handoff_actions.read_policy", return_value=self.policy),
+              patch("scripts.gt_handoff_actions.time.time", return_value=100),
+              patch("scripts.gt_handoff_actions.Specialist", return_value=self.endpoint),
+              patch("scripts.gt_handoff_actions.github_call", side_effect=github)):
+            with self.assertRaises(TimeoutError):
+                dispatch(self.store, self.policy, sha, "4", "run-1", authority, inbox_token="test")
+            key = output_path.read_text().strip().split("=", 1)[1]
+            self.assertEqual(self.state(key)["owner"], "AGT-ENG")
+            self.assertEqual(self.state(key)["state"], "prepared")
+            self.assertEqual(self.endpoint.calls, [])
+            dispatch(self.store, self.policy, sha, "4", "run-2", authority, inbox_token="test")
+            self.assertEqual(self.state(key)["owner"], "AGT-QA")
+            received = next(event for event in self.state(key)["events"] if event["state"] == "received")
+            self.assertEqual(received["evidence"]["authenticated_uid"], 1234)
+            self.assertTrue(publish(self.store, key, "test").endswith("issuecomment-1571"))
+        self.assertEqual(len([url for method, url in attempts if method == "POST" and "/158/" in url]), 1)
+        self.assertEqual(self.endpoint.calls, ["receive", "decide", "start", "review"])
+
+    def test_label_inbox_readback_and_explicit_github_failure(self):
+        self.configure_label_route()
+        key = self.prepare()
+        with patch("scripts.gt_handoff_actions.github_call") as github:
+            github.side_effect = HTTPError("https://api.github.com", 403, "denied", None, None)
+            with self.assertRaisesRegex(Blocked, "#158.*HTTP 403"):
+                publish(self.store, key, "synthetic", destination=158)
+        self.assertIsNone(self.state(key)["inbox_publication"])
+        self.assertEqual(self.state(key)["state"], "prepared")
+        self.assertEqual(self.endpoint.calls, [])
+
+        comment = {}
+
+        def github(method, url, token, payload=None):
+            if method == "POST":
+                self.assertTrue(url.endswith("/issues/158/comments"))
+                comment.update(id=42, body=payload["body"], user={"login": "github-actions[bot]"})
+                return {"id": 42}
+            self.assertTrue(url.endswith("/issues/comments/42"))
+            return comment
+
+        url = publish(self.store, key, "synthetic", github, destination=158)
+        self.assertTrue(url.endswith("/issues/158#issuecomment-42"))
+        self.assertEqual(self.state(key)["inbox_publication"], url)
+        self.assertEqual(self.state(key)["state"], "prepared")
+        self.assertEqual(self.state(key)["owner"], "AGT-ENG")
 
     def test_happy_path_and_duplicate(self):
         key = self.prepare()
