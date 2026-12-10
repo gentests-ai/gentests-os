@@ -5,8 +5,9 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError
+from unittest.mock import patch
 
-from scripts.gt_handoff_actions import publish
+from scripts.gt_handoff_actions import HandoffStore, publish
 from scripts import gt_handoff_recipient as recipient
 from scripts.gt_handoff_pilot import Blocked, advance, authorized, digest, edit, find, reserve
 
@@ -39,7 +40,7 @@ class Endpoint:
         self.timeout = None
         self.decision = "accepted"
         self.verdict = "approved"
-        self.divergent = False
+        self.delivery_mode = "matching"
 
     def exchange(self, operation, phase, key, binding):
         if operation == "submit":
@@ -56,10 +57,12 @@ class Endpoint:
             if phase == "review":
                 self.receipts[phase].update(
                     verdict=self.verdict, next_action="Registrar parecer.",
-                    delivery={} if self.divergent else binding["delivery"],
+                    delivery={"sha256": "c" * 64} if self.delivery_mode == "divergent" else binding["delivery"],
                     checks=[{"criterion": "evidence", "finding": "fixture",
                              "result": "pass" if self.verdict == "approved" else "fail"}],
                 )
+                if self.delivery_mode == "missing":
+                    del self.receipts[phase]["delivery"]
             if phase == "receive" and self.release is not None:
                 self.entered.set()
                 self.release.wait(5)
@@ -181,10 +184,55 @@ class HandoffTest(unittest.TestCase):
         self.endpoint.verdict = "changes_required"
         result = self.run_transfer(self.prepare())
         self.assertEqual(result["outcome"]["status"], "changes_required")
-        self.request["task"] = "two"
-        self.endpoint.divergent = True
-        result = self.run_transfer(self.prepare())
-        self.assertEqual(result["outcome"]["status"], "unverified")
+        self.assertEqual(result["state"], "changes_required")
+
+    def test_unverified_evidence_is_publishable_without_completion(self):
+        for mode in ("missing", "divergent"):
+            with self.subTest(mode=mode):
+                self.request["task"] = mode
+                self.endpoint = Endpoint()
+                self.endpoint.delivery_mode = mode
+                key = self.prepare()
+                result = self.run_transfer(key)
+                self.assertEqual(result["outcome"]["status"], "unverified")
+                self.assertEqual(result["state"], "unverified")
+                self.assertEqual(result["owner"], "QA")
+                self.assertNotIn("completed", [event["state"] for event in result["events"]])
+                self.assertEqual(self.run_transfer(key), result)
+                self.assertEqual(self.endpoint.calls.count("review"), 1)
+                def post(method, url, token, payload):
+                    self.assertEqual(method, "POST")
+                    self.assertIn('"status": "unverified"', payload["body"])
+                    return {"id": 123}
+                self.assertTrue(publish(self.store, key, "synthetic", post).endswith("issuecomment-123"))
+
+    def test_incomplete_journal_blocks_without_writes(self):
+        for saved in ({"schema": 1}, {"schema": 1, "transfers": []}):
+            with self.subTest(saved=saved):
+                self.store.saved = saved
+                with patch.object(self.store, "cas") as write:
+                    with self.assertRaisesRegex(Blocked, "integridade do journal.*Reconciliar"):
+                        self.prepare()
+                    write.assert_not_called()
+                self.assertEqual(self.store.saved, saved)
+        self.assertEqual(self.endpoint.calls, [])
+
+    @patch("scripts.gt_handoff_actions.time.sleep")
+    def test_journal_read_recovers_and_limits_transient_failures(self, sleep):
+        store = HandoffStore("synthetic")
+        expected = {"schema": 1, "transfers": {}}, "git-sha"
+        with patch.object(store, "get", side_effect=[TimeoutError, expected]) as read:
+            self.assertEqual(store.read(), expected)
+            self.assertEqual(read.call_count, 2)
+        with patch.object(store, "get", side_effect=TimeoutError) as read:
+            with self.assertRaisesRegex(Blocked, "três tentativas.*reconciliar"):
+                store.read()
+            self.assertEqual(read.call_count, 3)
+        with patch.object(store, "get", side_effect=ValueError("malformed")) as read:
+            with self.assertRaises(ValueError):
+                store.read()
+            read.assert_called_once()
+        self.assertEqual(sleep.call_count, 3)
 
     def test_recipient_persists_explicit_decision_and_fences_review(self):
         key = self.prepare()

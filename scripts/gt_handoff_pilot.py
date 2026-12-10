@@ -80,8 +80,12 @@ def find(journal, key):
 @contextmanager
 def edit(store):
     original, version = store.read()
-    if not isinstance(original, dict) or original.get("schema") != 1:
-        raise Blocked("journal absent or invalid")
+    if (not isinstance(original, dict) or original.get("schema") != 1
+            or not isinstance(original.get("transfers"), dict)
+            or not all(isinstance(item, dict) and item.get("id") == key
+                       and isinstance(item.get("events"), list)
+                       for key, item in original["transfers"].items())):
+        raise Blocked("integridade do journal inválida. Reconciliar com o histórico Git preservado.")
     journal = json.loads(encode(original))
     yield journal["transfers"]
     if journal != original and not store.cas(version, journal):
@@ -113,7 +117,7 @@ def reserve(store, binding, profile, run):
                 raise Blocked("dependency pending or divergent")
         if "max_active" in profile:
             count = sum(item["recipient"] == req["recipient"]
-                        and item["state"] not in ("completed", "returned")
+                        and item["state"] not in ("completed", "returned", "changes_required")
                         for item in journal.values())
             if not 0 <= count < profile["max_active"]:
                 raise Blocked("recipient capacity unavailable")
@@ -150,6 +154,9 @@ class Specialist:
             return json.loads(raw)
 
 
+FINAL_RESULTS = frozenset(("completed", "returned", "changes_required", "unverified"))
+
+
 PHASES = {
     "prepared": ("receive", "dispatch_reserved", "received"),
     "received": ("decide", "decision_reserved", "accepted"),
@@ -164,7 +171,7 @@ def advance(store, key, specialist, authorize, run, *, deadline):
     except Blocked as exc:
         with edit(store) as journal:
             transfer = find(journal, key)
-            if transfer["state"] not in ("completed", "returned"):
+            if transfer["state"] not in FINAL_RESULTS:
                 event = {"state": "blocked", "actor": "runtime", "run": run,
                          "at": datetime.now(timezone.utc).isoformat(),
                          "owner": transfer["owner"], "reason": str(exc),
@@ -179,7 +186,7 @@ def _advance(store, key, specialist, authorize, run, deadline):
         with edit(store) as journal:
             transfer = find(journal, key)
             state = transfer["state"]
-            if state in ("completed", "returned"):
+            if state in FINAL_RESULTS:
                 return transfer
             req = transfer["binding"]["request"]
             authorize()
@@ -252,4 +259,5 @@ def finish(current, reply, evidence):
         outcome.update(checks=[{k: check[k] for k in ("criterion", "result", "finding")}
                                for check in checks], next_action=reply["next_action"])
     record(current, "delivered", req["recipient"], evidence)
-    record(current, "completed", req["recipient"], evidence, outcome=outcome)
+    state = "completed" if outcome["status"] == "concluded" else outcome["status"]
+    record(current, state, req["recipient"], evidence, outcome=outcome)

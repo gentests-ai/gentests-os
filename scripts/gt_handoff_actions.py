@@ -8,13 +8,13 @@ import re
 import stat
 import subprocess
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
 from scripts.gt47_t08_executor_https import _RejectRedirects
 from scripts.gt47_t06_groq_runner import GitHubStore
 from scripts.gt_handoff_pilot import (
-    Blocked, Specialist, advance, authorized, edit, encode, find, reserve,
+    Blocked, FINAL_RESULTS, Specialist, advance, authorized, edit, encode, find, reserve,
 )
 
 CONFIG_DIR = Path("/etc/gt-handoff-157")
@@ -24,13 +24,26 @@ API = f"https://api.github.com/repos/{REPOSITORY}/issues/157/comments"
 
 class HandoffStore(GitHubStore):
     commit_message = "GT handoff #157 journal"
+    request_timeout = 5
+    transient_read_statuses = (408, 500, 502, 503, 504)
 
     def __init__(self, token):
         super().__init__(token)
         self.branch = "gt-handoff-157-state"
 
     def read(self):
-        return self.get("gt-handoff-157.json")
+        for delay in (0.25, 0.5, None):
+            try:
+                return self.get("gt-handoff-157.json")
+            except HTTPError as error:
+                if error.code not in self.transient_read_statuses:
+                    raise
+            except (TimeoutError, ConnectionError, URLError):
+                pass
+            if delay is not None:
+                time.sleep(delay)
+        raise Blocked("leitura do journal indisponível após três tentativas. "
+                      "Restabelecer acesso e reconciliar com o histórico Git antes de retomar.")
 
     def cas(self, version, state):
         if not version:
@@ -126,13 +139,13 @@ def publish(store, key, token, call=github_call):
     """Recover an ambiguous comment creation by searching for the exact bot record."""
     with edit(store) as journal:
         transfer = find(journal, key)
-        if transfer["state"] not in ("completed", "returned"):
+        if transfer["state"] not in FINAL_RESULTS:
             raise Blocked("terminal result pending")
         previous = transfer["publication"]
         if previous and previous != "reserved":
             return previous
         marker = f"<!-- gt-handoff-157:{key} -->"
-        fields = ("id", "owner", "binding", "events", "outcome")
+        fields = ("id", "state", "owner", "binding", "events", "outcome")
         body = marker + "\n### Registro do handoff\n\n" + "\n".join(
             "    " + line for line in json.dumps(
                 {k: transfer[k] for k in fields}, ensure_ascii=True, indent=2).splitlines())
